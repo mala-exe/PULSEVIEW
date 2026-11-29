@@ -18,5 +18,5 @@ juce_add_plugin(Lumen
 target_sources(Lumen PRIVATE Source/Plugin.cpp)
 target_compile_definitions(Lumen PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
 target_link_libraries(Lumen
-    PRIVATE juce::juce_audio_utils
+    PRIVATE juce::juce_audio_utils juce::juce_dsp
     PUBLIC juce::juce_recommended_config_flags)
