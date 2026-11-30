@@ -112,6 +112,32 @@ int main()
         for (int f = -40; f <= 40; ++f) { high += std::pow(toneAt(g2.sl, 1400 + f, 1, 2), 2); low += std::pow(toneAt(g2.sl, 700 + f, 1, 2), 2); }
         check(high > 16 * low, "GHOST: ottava sopra anche con altre note", std::sqrt(high));
     }
+    { // volume, mute, solo, low cut
+        auto v = play({ 700, 0 }, [](auto& s) { s[0].volume = -6; });
+        check(std::abs(rel(v.l) + 6) < 0.05, "volume -6 dB", rel(v.l));
+        auto m = play({ 700, 900 }, [](auto& s) { s[0].mute = true; });
+        check(toneAt(m.l, 700, 1, 2) < 1e-4 && toneAt(m.l, 900, 1, 2) > 0.19, "mute", toneAt(m.l, 700, 1, 2));
+        auto so = play({ 700, 900 }, [](auto& s) { s[0].solo = true; });
+        check(toneAt(so.l, 700, 1, 2) > 0.19 && toneAt(so.l, 900, 1, 2) < 1e-4, "solo", toneAt(so.l, 900, 1, 2));
+        auto c = play({ 50, 2000 }, [](auto& s) { s[0].lowCut = s[1].lowCut = 200; });
+        check(db(toneAt(c.l, 50, 1, 2) / 0.2) < -20 && std::abs(db(toneAt(c.l, 2000, 1, 2) / 0.2)) < 0.1, "low cut", db(toneAt(c.l, 50, 1, 2) / 0.2));
+        auto mc = play({ 115, 118 }, [](auto& s) { s[0].mute = true; }, true);
+        check(mc.e->clashes(1) == 0 && toneAt(mc.l, 118, 1, 2) > 0.19, "un suono muto non crea conflitti", toneAt(mc.l, 118, 1, 2));
+    }
+    { // AUTO ARRANGE
+        std::array<std::array<double, numBands>, numSources> a {};
+        std::array<std::string, numSources> names;
+        a[0][0] = 0.1; names[0] = "808";
+        a[1][3] = 0.05; names[1] = "VOCAL";
+        a[2][3] = 0.05; names[2] = "PIANO";
+        a[3][3] = 0.05; names[3] = "GUITAR";
+        a[4][5] = 0.02; names[4] = "HATS";
+        const auto r = arrange(a, names);
+        check(r[0].pan == 0 && r[0].height < 0 && r[0].lowCut == 20, "808 al centro, in basso, intero", r[0].height);
+        check(r[1].pan == 0 && r[1].priority == 0, "voce al centro con priorita'", r[1].pan);
+        check(r[2].pan * r[3].pan < 0, "suoni simili su lati opposti", r[2].pan - r[3].pan);
+        check(r[4].height > 0.5 && r[4].lowCut > 100 && ! r[5].present, "hats in alto e puliti, ingressi vuoti ignorati", r[4].height);
+    }
     { // robustezza
         auto wild = [](Settings (&s)[numSources]) {
             for (int i = 0; i < numSources; ++i) { s[i].fx = 1 + i % 6; s[i].amount = 1; s[i].distance = 1; s[i].height = i % 2 ? 1.f : -1.f; s[i].width = 2; }
