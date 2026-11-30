@@ -1,9 +1,16 @@
-# CURVA
+# AURA
 
-Equalizzatore parametrico VST3, 8 bande, con STEPS: ogni banda suona solo nei sedicesimi scelti, a tempo con la DAW.
+Mixer spaziale VST3 con effetti: un solo plugin, fino a 12 suoni mostrati come aloni in una stanza.
 
-- Doppio clic sul grafico: aggiunge una banda. Doppio clic o tasto destro sul punto: la toglie.
-- Trascina il punto: frequenza e gain. Rotellina: Q.
-- STEPS: clic o trascina sulle caselle. Funziona solo in Play (4/4, una battuta). Da fermo la banda e' sempre attiva.
+## Collegamento in FL Studio
+1. Mettere AURA su una traccia libera del mixer.
+2. Per ogni suono: selezionare la sua traccia, clic destro sull'invio verso AURA, **Sidechain to this track**.
+3. Togliere a quei suoni l'invio al Master.
+4. Wrapper (ingranaggio) > Processing > **Auto map inputs**. Poi Play.
 
-Build: scheda Actions, scaricare `CURVA-VST3` e copiare `CURVA.vst3` in `C:\Program Files\Common Files\VST3`.
+## Comandi
+- Trascinare un alone: sinistra/destra = pan, su/giu' = piu' brillante o piu' caldo. Rotellina = distanza. Doppio clic = torna al centro.
+- MAKE SPACE + DEPTH: abbassa le frequenze in conflitto del suono con priorita' minore (a parita', quello con ingresso piu' alto).
+- Effetti per ogni suono: Orbit, Breathe, Trail, Underwater, Old Radio, Ghost.
+
+Build: scheda Actions, scaricare `AURA-VST3` e copiare `AURA.vst3` in `C:\Program Files\Common Files\VST3`.

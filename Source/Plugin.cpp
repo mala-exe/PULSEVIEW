@@ -1,40 +1,37 @@
 #include <juce_audio_processors/juce_audio_processors.h>
-#include <juce_dsp/juce_dsp.h>
+#include <juce_audio_basics/juce_audio_basics.h>
 #include <array>
 #include <atomic>
-#include <cmath>
-#include "Eq.h"
+#include "Engine.h"
 
 using APVTS = juce::AudioProcessorValueTreeState;
-static constexpr int numBands = 8;
+using aura::numSources;
 
-static juce::String pid(const char* name, int band) { return juce::String(name) + juce::String(band); }
-static const juce::StringArray typeNames { "Bell", "Low Shelf", "High Shelf", "Low Cut", "High Cut", "Notch" };
+static juce::String pid(const char* name, int i) { return juce::String(name) + juce::String(i); }
+static const juce::StringArray fxNames { "Off", "Orbit", "Breathe", "Trail", "Underwater", "Old Radio", "Ghost" };
 
 static APVTS::ParameterLayout makeLayout()
 {
     APVTS::ParameterLayout layout;
-    auto skewed = [](float lo, float hi, float centre) {
-        juce::NormalisableRange<float> r(lo, hi);
-        r.setSkewForCentre(centre);
-        return r;
+    auto number = [&layout](const juce::String& id, const juce::String& name, float lo, float hi, float def) {
+        layout.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID { id, 1 }, name,
+                                                               juce::NormalisableRange<float>(lo, hi), def));
     };
-    const float defaults[numBands] = { 40, 100, 250, 600, 1500, 3500, 8000, 14000 };
-    for (int b = 0; b < numBands; ++b)
+    for (int i = 0; i < numSources; ++i)
     {
-        const auto n = " " + juce::String(b + 1);
-        layout.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { pid("on", b), 1 }, "On" + n, false));
-        layout.add(std::make_unique<juce::AudioParameterChoice>(juce::ParameterID { pid("type", b), 1 }, "Type" + n, typeNames, 0));
-        layout.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID { pid("freq", b), 1 }, "Freq" + n,
-                                                               skewed(20.0f, 20000.0f, 632.0f), defaults[b]));
-        layout.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID { pid("gain", b), 1 }, "Gain" + n,
-                                                               juce::NormalisableRange<float>(-18.0f, 18.0f), 0.0f));
-        layout.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID { pid("q", b), 1 }, "Q" + n,
-                                                               skewed(0.1f, 18.0f, 1.0f), 0.71f));
-        layout.add(std::make_unique<juce::AudioParameterInt>(juce::ParameterID { pid("steps", b), 1 }, "Steps" + n, 0, 65535, 65535));
+        const auto n = " " + juce::String(i + 1);
+        number(pid("pan", i), "Pan" + n, -1.0f, 1.0f, 0.0f);
+        number(pid("height", i), "Height" + n, -1.0f, 1.0f, 0.0f);
+        number(pid("dist", i), "Distance" + n, 0.0f, 1.0f, 0.0f);
+        number(pid("width", i), "Width" + n, 0.0f, 2.0f, 1.0f);
+        number(pid("amount", i), "FX Amount" + n, 0.0f, 1.0f, 0.5f);
+        layout.add(std::make_unique<juce::AudioParameterChoice>(juce::ParameterID { pid("fx", i), 1 }, "FX" + n, fxNames, 0));
+        layout.add(std::make_unique<juce::AudioParameterChoice>(juce::ParameterID { pid("prio", i), 1 }, "Priority" + n,
+                                                                juce::StringArray { "High", "Normal", "Low" }, 1));
     }
-    layout.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID { "out", 1 }, "Output",
-                                                           juce::NormalisableRange<float>(-18.0f, 18.0f), 0.0f));
+    layout.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { "space", 1 }, "Make Space", false));
+    number("depth", "Space Depth", 0.0f, 12.0f, 6.0f);
+    number("out", "Output", -18.0f, 12.0f, 0.0f);
     layout.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { "bypass", 1 }, "Bypass", false));
     return layout;
 }
@@ -42,206 +39,223 @@ static APVTS::ParameterLayout makeLayout()
 class Processor : public juce::AudioProcessor
 {
 public:
-    static constexpr int fftSize = 4096;
+    static constexpr int maxChunk = 1024;
 
-    Processor() : AudioProcessor(BusesProperties()
-                      .withInput("Input", juce::AudioChannelSet::stereo(), true)
-                      .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-                  params(*this, nullptr, "CURVA", makeLayout())
+    static BusesProperties buses()
     {
-        for (int b = 0; b < numBands; ++b)
+        auto b = BusesProperties().withInput("Main", juce::AudioChannelSet::stereo(), true)
+                                  .withOutput("Output", juce::AudioChannelSet::stereo(), true);
+        for (int i = 0; i < numSources; ++i)
+            b = b.withInput("Input " + juce::String(i + 1), juce::AudioChannelSet::stereo(), true);
+        return b;
+    }
+
+    Processor() : AudioProcessor(buses()), params(*this, nullptr, "AURA", makeLayout())
+    {
+        for (int i = 0; i < numSources; ++i)
         {
-            auto& r = raw[(size_t) b];
-            r.on = params.getRawParameterValue(pid("on", b));
-            r.type = params.getRawParameterValue(pid("type", b));
-            r.freq = params.getRawParameterValue(pid("freq", b));
-            r.gain = params.getRawParameterValue(pid("gain", b));
-            r.q = params.getRawParameterValue(pid("q", b));
-            r.steps = params.getRawParameterValue(pid("steps", b));
+            auto& r = raw[(size_t) i];
+            r = { params.getRawParameterValue(pid("pan", i)), params.getRawParameterValue(pid("height", i)),
+                  params.getRawParameterValue(pid("dist", i)), params.getRawParameterValue(pid("width", i)),
+                  params.getRawParameterValue(pid("amount", i)), params.getRawParameterValue(pid("fx", i)),
+                  params.getRawParameterValue(pid("prio", i)) };
         }
-        outParam = params.getRawParameterValue("out");
-        bypassParam = params.getRawParameterValue("bypass");
-        for (auto& v : scopePre) v = 0.0f;
-        for (auto& v : scopePost) v = 0.0f;
+        space = params.getRawParameterValue("space");
+        depth = params.getRawParameterValue("depth");
+        outGain = params.getRawParameterValue("out");
+        bypass = params.getRawParameterValue("bypass");
+        for (int i = 0; i < numSources; ++i) { level[(size_t) i] = 0; shownPan[(size_t) i] = 0; shownDist[(size_t) i] = 0; clash[(size_t) i] = 0; }
     }
 
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override
     {
-        const auto out = layouts.getMainOutputChannelSet();
-        return out == layouts.getMainInputChannelSet()
-            && (out == juce::AudioChannelSet::mono() || out == juce::AudioChannelSet::stereo());
+        const auto stereo = juce::AudioChannelSet::stereo();
+        if (layouts.getMainInputChannelSet() != stereo || layouts.getMainOutputChannelSet() != stereo) return false;
+        for (int i = 1; i < layouts.inputBuses.size(); ++i)
+        {
+            const auto& set = layouts.inputBuses.getReference(i);
+            if (! set.isDisabled() && set != stereo && set != juce::AudioChannelSet::mono()) return false;
+        }
+        return true;
     }
 
     void prepareToPlay(double sr, int) override
     {
+        engine.prepare(sr);
+        reverb.setSampleRate(sr);
+        juce::Reverb::Parameters p;
+        p.roomSize = 0.6f;
+        p.damping = 0.45f;
+        p.wetLevel = 0.33f;
+        p.dryLevel = 0.0f;
+        p.width = 1.0f;
+        reverb.setParameters(p);
+        reverb.reset();
+        mix.setSize(4, maxChunk);
+        direct.setSize(2, maxChunk);
+        gain.reset(sr, 0.02);
+        gain.setCurrentAndTargetValue(juce::Decibels::decibelsToGain(outGain->load()));
+        dry.reset(sr, 0.02);
+        dry.setCurrentAndTargetValue(bypass->load() > 0.5f ? 1.0f : 0.0f);
+        freeBeat = 0;
         rate = sr;
-        for (int b = 0; b < numBands; ++b)
-        {
-            auto& band = bands[(size_t) b];
-            const auto& r = raw[(size_t) b];
-            band.freq = r.freq->load();
-            band.gain = r.gain->load();
-            band.q = r.q->load();
-            band.type = (int) r.type->load();
-            band.wet = 0;
-            for (auto& s : band.state) s.reset();
-        }
-        output = juce::Decibels::decibelsToGain((double) outParam->load());
     }
     void releaseResources() override {}
     juce::AudioProcessorParameter* getBypassParameter() const override { return params.getParameter("bypass"); }
+    double getTailLengthSeconds() const override { return 4.0; }
 
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
     {
         juce::ScopedNoDenormals noDenormals;
-        const int channels = juce::jmin(2, buffer.getNumChannels());
         const int samples = buffer.getNumSamples();
-        if (channels == 0) return;
+        if (buffer.getNumChannels() < 2) return;
 
-        bool playing = false;
-        double ppq = 0, bpm = 120;
+        double bpm = 120.0, beat = freeBeat;
         if (auto* head = getPlayHead())
             if (auto position = head->getPosition())
             {
                 if (auto v = position->getBpm()) bpm = *v;
                 if (auto v = position->getPpqPosition())
-                {
-                    ppq = *v;
-                    playing = position->getIsPlaying();
-                }
+                    if (position->getIsPlaying()) beat = *v;
             }
+        const double beatsPerSample = juce::jlimit(40.0, 300.0, bpm) / (60.0 * rate);
+        freeBeat = beat + samples * beatsPerSample;
 
-        const bool bypass = bypassParam->load() > 0.5f;
-        const double targetOut = bypass ? 1.0 : juce::Decibels::decibelsToGain((double) outParam->load());
-        const double smooth = 1.0 - std::exp(-16.0 / (0.02 * rate));    // parametri: 20 ms
-        const double gate = 1.0 - std::exp(-1.0 / (0.003 * rate));      // passi: 3 ms, senza click
-
-        float peak = 0;
-        int pos = scopePos.load();
-        for (int start = 0; start < samples; start += 16)
+        aura::Settings settings[numSources];
+        for (int i = 0; i < numSources; ++i)
         {
-            const int length = juce::jmin(16, samples - start);
-            for (int b = 0; b < numBands; ++b)
+            const auto& r = raw[(size_t) i];
+            settings[i] = { r.pan->load(), r.height->load(), r.dist->load(), r.width->load(), r.amount->load(),
+                            (int) r.fx->load(), (int) r.prio->load() };
+        }
+        gain.setTargetValue(juce::Decibels::decibelsToGain(outGain->load()));
+        dry.setTargetValue(bypass->load() > 0.5f ? 1.0f : 0.0f);
+
+        const float* inputs[numSources][2] {};
+        for (int i = 0; i < numSources && i + 1 < getBusCount(true); ++i)
+        {
+            auto bus = getBusBuffer(buffer, true, i + 1);
+            if (bus.getNumChannels() > 0) inputs[i][0] = bus.getReadPointer(0);
+            if (bus.getNumChannels() > 1) inputs[i][1] = bus.getReadPointer(1);
+        }
+
+        for (int start = 0; start < samples; start += maxChunk)
+        {
+            const int length = juce::jmin(maxChunk, samples - start);
+            const float* in[numSources][2] {};
+            for (int i = 0; i < numSources; ++i)
+                for (int c = 0; c < 2; ++c)
+                    if (inputs[i][c] != nullptr) in[i][c] = inputs[i][c] + start;
+
+            // l'audio normale della traccia passa senza essere toccato
+            for (int c = 0; c < 2; ++c) direct.copyFrom(c, 0, buffer, c, start, length);
+            mix.clear(0, length);
+            engine.process(in, mix.getWritePointer(0), mix.getWritePointer(1), mix.getWritePointer(2), mix.getWritePointer(3),
+                           length, settings, space->load() > 0.5f, depth->load(), beat + start * beatsPerSample, bpm);
+            reverb.processStereo(mix.getWritePointer(2), mix.getWritePointer(3), length);
+
+            for (int n = 0; n < length; ++n)
             {
-                auto& band = bands[(size_t) b];
-                const auto& r = raw[(size_t) b];
-                const int type = (int) r.type->load();
-                if (type != band.type)
+                const float g = gain.getNextValue(), d = dry.getNextValue();
+                for (int c = 0; c < 2; ++c)
                 {
-                    band.type = type;
-                    for (auto& s : band.state) s.reset();
-                    band.wet = 0;
+                    float plain = 0;
+                    if (d > 0.0f)
+                        for (int i = 0; i < numSources; ++i)
+                            if (const float* p = in[i][c] != nullptr ? in[i][c] : in[i][0]) plain += p[n];
+                    const float wet = (mix.getSample(c, n) + mix.getSample(c + 2, n)) * g;
+                    buffer.setSample(c, start + n, direct.getSample(c, n) + wet * (1.0f - d) + plain * d);
                 }
-                band.freq *= std::pow((double) r.freq->load() / band.freq, smooth);
-                band.gain += smooth * (r.gain->load() - band.gain);
-                band.q += smooth * (r.q->load() - band.q);
-                band.coeffs = eq::make(band.type, band.freq, band.gain, band.q, rate);
-                band.enabled = ! bypass && r.on->load() > 0.5f;
-                band.mask = (int) r.steps->load();
-            }
-
-            for (int i = start; i < start + length; ++i)
-            {
-                const int step = playing ? eq::stepAt(ppq + i * bpm / (60.0 * rate)) : -1;
-                double value[2] { 0, 0 };
-                float mono = 0;
-                for (int c = 0; c < channels; ++c)
-                {
-                    value[c] = buffer.getSample(c, i);
-                    mono += (float) value[c] / (float) channels;
-                }
-                scopePre[(size_t) pos].store(mono, std::memory_order_relaxed);
-
-                for (auto& band : bands)
-                {
-                    const bool active = band.enabled && (step < 0 || ((band.mask >> step) & 1) != 0);
-                    band.wet += gate * ((active ? 1.0 : 0.0) - band.wet);
-                    if (! band.enabled && band.wet < 1.0e-5) { band.wet = 0; continue; }
-                    for (int c = 0; c < channels; ++c)
-                    {
-                        const double y = band.state[(size_t) c].process(value[c], band.coeffs);
-                        value[c] += band.wet * (y - value[c]);
-                    }
-                }
-
-                output += 0.002 * (targetOut - output);
-                mono = 0;
-                for (int c = 0; c < channels; ++c)
-                {
-                    const float y = (float) (value[c] * output);
-                    buffer.setSample(c, i, y);
-                    peak = juce::jmax(peak, std::abs(y));
-                    mono += y / (float) channels;
-                }
-                scopePost[(size_t) pos].store(mono, std::memory_order_relaxed);
-                pos = (pos + 1) % fftSize;
             }
         }
-        scopePos = pos;
-        peakOut = juce::jmax(peakOut.load(), peak);
-        currentStep = playing ? eq::stepAt(ppq) : -1;
+
+        unsigned alive = 0;
+        for (int i = 0; i < numSources; ++i)
+        {
+            const auto& s = engine.source(i);
+            level[(size_t) i] = (float) s.level;
+            shownPan[(size_t) i] = (float) s.pan;
+            shownDist[(size_t) i] = (float) s.distance;
+            clash[(size_t) i] = engine.clashes(i);
+            if (s.level > 0.001) alive |= 1u << i;
+        }
+        seen.fetch_or(alive);
+        mainLevel = direct.getMagnitude(0, juce::jmin(samples, maxChunk));
     }
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
-    const juce::String getName() const override { return "CURVA"; }
+    const juce::String getName() const override { return "AURA"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
-    double getTailLengthSeconds() const override { return 0; }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram(int) override {}
     const juce::String getProgramName(int) override { return {}; }
     void changeProgramName(int, const juce::String&) override {}
 
+    juce::ValueTree snapshot()
+    {
+        auto state = params.copyState();
+        state.setProperty("seen", (int) seen.load(), nullptr);
+        return state;
+    }
+    void restore(const juce::ValueTree& state)
+    {
+        params.replaceState(state);
+        seen.fetch_or((unsigned) (int) state.getProperty("seen", 0));
+    }
     void getStateInformation(juce::MemoryBlock& data) override
     {
-        if (auto xml = params.copyState().createXml()) copyXmlToBinary(*xml, data);
+        if (auto xml = snapshot().createXml()) copyXmlToBinary(*xml, data);
     }
     void setStateInformation(const void* data, int size) override
     {
         if (auto xml = getXmlFromBinary(data, size))
-            if (xml->hasTagName(params.state.getType())) params.replaceState(juce::ValueTree::fromXml(*xml));
+            if (xml->hasTagName(params.state.getType())) restore(juce::ValueTree::fromXml(*xml));
     }
-
-    // confronto A/B di tutte le bande
     void switchAB()
     {
-        ab[(size_t) slot] = params.copyState();
+        ab[(size_t) slot] = snapshot();
         slot = 1 - slot;
-        if (ab[(size_t) slot].isValid()) params.replaceState(ab[(size_t) slot].createCopy());
+        if (ab[(size_t) slot].isValid()) restore(ab[(size_t) slot].createCopy());
+    }
+
+    juce::String sourceName(int i) const
+    {
+        return params.state.getProperty(pid("name", i), "INPUT " + juce::String(i + 1)).toString();
+    }
+    void setSourceName(int i, const juce::String& name)
+    {
+        const auto clean = name.trim().substring(0, 12).toUpperCase();
+        if (clean.isEmpty()) params.state.removeProperty(pid("name", i), nullptr);
+        else params.state.setProperty(pid("name", i), clean, nullptr);
     }
 
     APVTS params;
-    std::array<std::atomic<float>, fftSize> scopePre, scopePost;
-    std::atomic<int> scopePos { 0 }, currentStep { -1 };
-    std::atomic<float> peakOut { 0.0f };
+    std::array<std::atomic<float>, numSources> level, shownPan, shownDist;
+    std::array<std::atomic<unsigned>, numSources> clash;
+    std::atomic<unsigned> seen { 0 };
+    std::atomic<float> mainLevel { 0.0f };
     int slot = 0, selected = 0;
-    bool analyzer = true;
 
 private:
-    struct Raw { std::atomic<float>*on, *type, *freq, *gain, *q, *steps; };
-    struct Band
-    {
-        eq::Coeffs coeffs;
-        std::array<eq::State, 2> state;
-        double freq = 1000, gain = 0, q = 0.71, wet = 0;
-        int type = 0, mask = 65535;
-        bool enabled = false;
-    };
-    std::array<Raw, numBands> raw {};
-    std::array<Band, numBands> bands;
+    struct Raw { std::atomic<float>*pan, *height, *dist, *width, *amount, *fx, *prio; };
+    std::array<Raw, numSources> raw {};
+    std::atomic<float>*space = nullptr, *depth = nullptr, *outGain = nullptr, *bypass = nullptr;
+    aura::Engine engine;
+    juce::Reverb reverb;
+    juce::AudioBuffer<float> mix, direct;
+    juce::SmoothedValue<float> gain, dry;
     std::array<juce::ValueTree, 2> ab;
-    std::atomic<float>* outParam = nullptr;
-    std::atomic<float>* bypassParam = nullptr;
-    double rate = 44100, output = 1;
+    double rate = 44100, freeBeat = 0;
 };
 
-static juce::Colour bandColour(int b)
+static juce::Colour sourceColour(int i)
 {
-    const juce::uint32 colours[numBands] = { 0xfff43f5e, 0xfffb923c, 0xfffacc15, 0xff34d399,
-                                             0xff22d3ee, 0xffa78bfa, 0xfff472b6, 0xff93c5fd };
-    return juce::Colour(colours[b]);
+    const juce::uint32 colours[numSources] = { 0xfff43f5e, 0xfffb923c, 0xfffacc15, 0xff34d399, 0xff22d3ee, 0xff8b5cf6,
+                                               0xfff472b6, 0xff60a5fa, 0xffa3e635, 0xff2dd4bf, 0xffe879f9, 0xffcbd5e1 };
+    return juce::Colour(colours[i]);
 }
 
 struct Look : juce::LookAndFeel_V4
@@ -257,7 +271,6 @@ struct Look : juce::LookAndFeel_V4
                                 .withMultipliedAlpha(slider.isEnabled() ? 1.0f : 0.3f);
         auto point = [&c](float a, float r) { return juce::Point<float>(c.x + std::sin(a) * r, c.y - std::cos(a) * r); };
         auto circle = [&c](float r) { return juce::Rectangle<float>(c.x - r, c.y - r, r * 2.0f, r * 2.0f); };
-
         juce::Path track, value;
         track.addCentredArc(c.x, c.y, radius, radius, 0.0f, startAngle, endAngle, true);
         value.addCentredArc(c.x, c.y, radius, radius, 0.0f, startAngle, angle, true);
@@ -269,56 +282,95 @@ struct Look : juce::LookAndFeel_V4
                                                juce::Colour(0xff1b1822), c.x, c.y + radius * 0.8f, false));
         g.fillEllipse(circle(radius * 0.76f));
         g.setColour(juce::Colour(0xff252130));
-        g.fillEllipse(circle(radius * 0.64f));
+        g.fillEllipse(circle(radius * 0.62f));
         g.setColour(colour);
-        g.drawLine({ point(angle, radius * 0.25f), point(angle, radius * 0.6f) }, 3.0f);
+        g.drawLine({ point(angle, radius * 0.22f), point(angle, radius * 0.58f) }, 3.0f);
     }
 };
 
+static void drawText(juce::Graphics& g, const juce::String& s, juce::Rectangle<int> r, float size, juce::Colour c,
+                     juce::Justification j = juce::Justification::centredLeft, bool bold = false)
+{
+    g.setColour(c);
+    g.setFont(juce::Font(juce::FontOptions(size, bold ? juce::Font::bold : juce::Font::plain)));
+    g.drawText(s, r, j);
+}
+
 class Editor : public juce::AudioProcessorEditor, private juce::Timer
 {
-    static constexpr int fftSize = Processor::fftSize, bins = fftSize / 2;
-
 public:
     explicit Editor(Processor& p) : AudioProcessorEditor(p), proc(p)
     {
-        dbPre.fill(-120.0f);
-        dbPost.fill(-120.0f);
         look.setColour(juce::Slider::textBoxTextColourId, juce::Colour(0xfff1eef8));
         look.setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
-        look.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff25212f));
+        look.setColour(juce::Slider::trackColourId, juce::Colour(0xffa78bfa));
+        look.setColour(juce::Slider::backgroundColourId, juce::Colour(0xff08060c));
+        look.setColour(juce::Slider::thumbColourId, juce::Colours::white);
+        look.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff221e2d));
         look.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff4c2f8f));
-        look.setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff25212f));
+        look.setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff221e2d));
         look.setColour(juce::ComboBox::outlineColourId, juce::Colour(0x33ffffff));
-        look.setColour(juce::PopupMenu::backgroundColourId, juce::Colour(0xff25212f));
+        look.setColour(juce::PopupMenu::backgroundColourId, juce::Colour(0xff221e2d));
         look.setColour(juce::PopupMenu::highlightedBackgroundColourId, juce::Colour(0xff6d28d9));
         setLookAndFeel(&look);
 
-        for (auto* s : { &freq, &gain, &q, &out })
+        for (auto* s : { &pan, &height, &distance, &width })
         {
             s->setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-            s->setTextBoxStyle(juce::Slider::TextBoxRight, false, 78, 20);
+            s->setTextBoxStyle(juce::Slider::TextBoxBelow, false, 80, 18);
             addAndMakeVisible(s);
         }
-        out.setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(0xffa78bfa));
-        outLink = std::make_unique<APVTS::SliderAttachment>(proc.params, "out", out);
+        for (auto* s : { &amount, &depth, &output })
+        {
+            s->setSliderStyle(juce::Slider::LinearHorizontal);
+            s->setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+            s->setPopupDisplayEnabled(true, false, this);
+            addAndMakeVisible(s);
+        }
+        output.textFromValueFunction = depth.textFromValueFunction = [](double v) { return juce::String(v, 1) + " dB"; };
+        depthLink = std::make_unique<APVTS::SliderAttachment>(proc.params, "depth", depth);
+        outputLink = std::make_unique<APVTS::SliderAttachment>(proc.params, "out", output);
+        output.setDoubleClickReturnValue(true, 0.0);
 
-        typeBox.addItemList(typeNames, 1);
-        addAndMakeVisible(typeBox);
-
-        analyzerButton.setClickingTogglesState(true);
-        analyzerButton.setToggleState(proc.analyzer, juce::dontSendNotification);
-        analyzerButton.onClick = [this] { proc.analyzer = analyzerButton.getToggleState(); };
+        spaceButton.setClickingTogglesState(true);
+        spaceLink = std::make_unique<APVTS::ButtonAttachment>(proc.params, "space", spaceButton);
         bypassButton.setClickingTogglesState(true);
         bypassLink = std::make_unique<APVTS::ButtonAttachment>(proc.params, "bypass", bypassButton);
         abButton.setButtonText(proc.slot == 0 ? "A" : "B");
-        abButton.onClick = [this] { proc.switchAB(); abButton.setButtonText(proc.slot == 0 ? "A" : "B"); };
-        allButton.onClick = [this] { setValue("steps", proc.selected, 65535.0f); };
-        invertButton.onClick = [this] { setValue("steps", proc.selected, (float) (65535 ^ (int) value("steps", proc.selected))); };
-        for (auto* b : { &analyzerButton, &bypassButton, &abButton, &allButton, &invertButton }) addAndMakeVisible(b);
+        abButton.onClick = [this] {
+            proc.switchAB();
+            abButton.setButtonText(proc.slot == 0 ? "A" : "B");
+            select(proc.selected);
+        };
+        for (auto* b : { &spaceButton, &abButton, &bypassButton }) addAndMakeVisible(b);
+
+        for (int k = 0; k < 6; ++k)
+        {
+            fxButtons[(size_t) k].setButtonText(fxNames[k + 1].toUpperCase());
+            fxButtons[(size_t) k].onClick = [this, k] {
+                const int now = (int) value("fx", proc.selected);
+                setValue("fx", proc.selected, now == k + 1 ? 0.0f : (float) (k + 1));
+                timerCallback();
+            };
+            addAndMakeVisible(fxButtons[(size_t) k]);
+        }
+        priority.addItemList({ "High priority", "Normal priority", "Low priority" }, 1);
+        addAndMakeVisible(priority);
+
+        name.setEditable(false, true, false);
+        name.setFont(juce::Font(juce::FontOptions(16.0f, juce::Font::bold)));
+        name.setColour(juce::Label::textColourId, juce::Colours::white);
+        name.setColour(juce::Label::textWhenEditingColourId, juce::Colours::white);
+        name.onTextChange = [this] {
+            proc.setSourceName(proc.selected, name.getText());
+            name.setText(proc.sourceName(proc.selected), juce::dontSendNotification);
+            repaint();
+        };
+        addAndMakeVisible(name);
 
         select(proc.selected);
-        setSize(900, 610);
+        setSize(980, 620);
+        timerCallback();
         startTimerHz(30);
     }
 
@@ -326,424 +378,393 @@ public:
 
     void paint(juce::Graphics& g) override
     {
-        g.setGradientFill(juce::ColourGradient::vertical(juce::Colour(0xff15121f), 0.0f, juce::Colour(0xff0a0810), 610.0f));
+        g.setGradientFill(juce::ColourGradient::vertical(juce::Colour(0xff17132a), 0.0f, juce::Colour(0xff09070f), 620.0f));
         g.fillAll();
         g.setColour(juce::Colour(0xff0b0910));
-        g.fillRect(0, 0, 900, 44);
-        g.setColour(juce::Colour(0x99a78bfa));
-        g.fillRect(0, 43, 900, 1);
-        text(g, "CURVA", { 18, 0, 100, 44 }, 22.0f, juce::Colour(0xfff1eef8), juce::Justification::centredLeft, true);
-        text(g, "PARAMETRIC EQ", { 108, 2, 140, 44 }, 11.0f, juce::Colour(0xff8b849c), juce::Justification::centredLeft);
+        g.fillRect(0, 0, 980, 48);
+        g.setColour(juce::Colour(0x998b5cf6));
+        g.fillRect(0, 47, 980, 1);
+        drawText(g, "AURA", { 18, 0, 90, 48 }, 23.0f, juce::Colour(0xfff4f0ff), juce::Justification::centredLeft, true);
+        drawText(g, "SPATIAL MIXER", { 98, 2, 120, 48 }, 11.0f, juce::Colour(0xff8b849c));
+        drawText(g, "OUTPUT", { 270, 0, 56, 48 }, 10.0f, juce::Colour(0xff8b849c), juce::Justification::centredRight, true);
+        drawText(g, "DEPTH", { 480, 0, 50, 48 }, 10.0f, juce::Colour(0xff8b849c), juce::Justification::centredRight, true);
 
-        drawGraph(g);
-        drawMeter(g);
-
-        for (int b = 0; b < numBands; ++b)
-        {
-            const auto r = chip(b);
-            const bool on = value("on", b) > 0.5f, sel = on && b == proc.selected;
-            g.setColour(juce::Colour(sel ? 0xff221d30 : 0xff17141f));
-            g.fillRoundedRectangle(r.toFloat(), 6.0f);
-            g.setColour(sel ? bandColour(b) : juce::Colour(0x18ffffff));
-            g.drawRoundedRectangle(r.toFloat(), 6.0f, 1.0f);
-            g.setColour(on ? bandColour(b) : juce::Colour(0xff4b4658));
-            g.fillEllipse((float) r.getX() + 10.0f, (float) r.getCentreY() - 5.0f, 10.0f, 10.0f);
-            text(g, on ? typeNames[(int) value("type", b)].toUpperCase() : juce::String("+ ADD"), r.withTrimmedLeft(27), 11.0f,
-                 juce::Colour(on ? 0xffddd6ee : 0xff6f687f), juce::Justification::centredLeft);
-        }
-
-        g.setColour(juce::Colour(0xff191622));
-        g.fillRoundedRectangle(46.0f, 468.0f, 808.0f, 130.0f, 10.0f);
-        g.setColour(juce::Colour(0x18ffffff));
-        g.drawRoundedRectangle(46.0f, 468.0f, 808.0f, 130.0f, 10.0f, 1.0f);
-
-        const int s = proc.selected;
-        const bool on = value("on", s) > 0.5f;
-        const auto colour = bandColour(s);
-        text(g, "BAND " + juce::String(s + 1), { 66, 478, 120, 18 }, 12.0f, colour, juce::Justification::centredLeft, true);
-        const char* labels[] = { "FREQ", "GAIN", "Q", "OUTPUT" };
-        const int xs[] = { 214, 372, 530, 706 };
-        for (int i = 0; i < 4; ++i)
-            text(g, labels[i], { xs[i], 474, 100, 14 }, 10.0f, juce::Colour(0xff8b849c), juce::Justification::centredLeft);
-
-        // STEPS: la banda suona solo nei sedicesimi accesi
-        text(g, "STEPS", { 66, 552, 60, 30 }, 13.0f, colour, juce::Justification::centredLeft, true);
-        const int mask = (int) value("steps", s), now = proc.currentStep;
-        for (int i = 0; i < 16; ++i)
-        {
-            const auto r = cell(i).toFloat();
-            const bool lit = on && ((mask >> i) & 1) != 0;
-            g.setColour(lit ? colour.withAlpha(i == now ? 1.0f : 0.72f) : juce::Colour(i % 4 == 0 ? 0xff322c42 : 0xff262131));
-            g.fillRoundedRectangle(r, 5.0f);
-            if (i == now)
-            {
-                g.setColour(juce::Colours::white);
-                g.drawRoundedRectangle(r, 5.0f, 2.0f);
-            }
-            text(g, juce::String(i + 1), cell(i), 10.0f, juce::Colour(lit ? 0xff0a0810 : 0xff6f687f), juce::Justification::centred);
-        }
+        drawStage(g);
+        drawPanel(g);
+        drawChips(g);
     }
 
     void resized() override
     {
-        abButton.setBounds(650, 10, 34, 25);
-        analyzerButton.setBounds(690, 10, 90, 25);
-        bypassButton.setBounds(786, 10, 98, 25);
-        typeBox.setBounds(64, 504, 128, 28);
-        freq.setBounds(214, 488, 142, 52);
-        gain.setBounds(372, 488, 142, 52);
-        q.setBounds(530, 488, 142, 52);
-        out.setBounds(706, 488, 142, 52);
-        allButton.setBounds(730, 554, 40, 28);
-        invertButton.setBounds(774, 554, 74, 28);
+        output.setBounds(330, 12, 130, 24);
+        depth.setBounds(534, 12, 130, 24);
+        spaceButton.setBounds(680, 11, 110, 26);
+        abButton.setBounds(800, 11, 34, 26);
+        bypassButton.setBounds(842, 11, 118, 26);
+        name.setBounds(742, 74, 160, 28);
+        pan.setBounds(732, 122, 100, 76);
+        height.setBounds(840, 122, 100, 76);
+        distance.setBounds(732, 216, 100, 76);
+        width.setBounds(840, 216, 100, 76);
+        for (int k = 0; k < 6; ++k) fxButtons[(size_t) k].setBounds(724 + (k % 2) * 114, 320 + (k / 2) * 36, 110, 30);
+        amount.setBounds(720, 444, 232, 24);
+        priority.setBounds(724, 482, 224, 26);
     }
 
     void mouseDown(const juce::MouseEvent& e) override
     {
-        const auto p = e.getPosition();
-        const int hit = bandAt(p.toFloat());
-        if (hit >= 0)
-        {
-            select(hit);
-            if (e.mods.isPopupMenu()) { setValue("on", hit, 0.0f); return; }
-            dragging = hit;
-            for (auto* name : { "freq", "gain" }) proc.params.getParameter(pid(name, hit))->beginChangeGesture();
-            return;
-        }
-        for (int b = 0; b < numBands; ++b)
-            if (chip(b).contains(p))
-            {
-                if (value("on", b) < 0.5f) add(b, (float) fx(450.0f), 0.0f);
-                else if (e.mods.isPopupMenu()) setValue("on", b, 0.0f);
-                select(b);
-                return;
-            }
-        for (int i = 0; i < 16; ++i)
-            if (cell(i).contains(p) && value("on", proc.selected) > 0.5f)
-            {
-                painting = (((int) value("steps", proc.selected) >> i) & 1) != 0 ? 0 : 1;
-                paintStep(i);
-                return;
-            }
+        const int chipHit = chipAt(e.getPosition());
+        if (chipHit >= 0) { select(chipHit); return; }
+        const int hit = haloAt(e.position);
+        if (hit < 0) return;
+        select(hit);
+        dragging = hit;
+        startPan = value("pan", hit);
+        startHeight = value("height", hit);
+        for (auto* id : { "pan", "height" }) proc.params.getParameter(pid(id, hit))->beginChangeGesture();
     }
-
     void mouseDrag(const juce::MouseEvent& e) override
     {
-        if (dragging >= 0)
-        {
-            drag("freq", dragging, (float) fx((float) e.x));
-            const int type = (int) value("type", dragging);
-            if (type <= eq::highShelf) drag("gain", dragging, (float) dbAt((float) e.y));
-        }
-        else if (painting >= 0)
-            for (int i = 0; i < 16; ++i)
-                if (cell(i).contains(e.getPosition())) paintStep(i);
+        if (dragging < 0) return;
+        const float s = scaleAt(value("dist", dragging));
+        drag("pan", dragging, juce::jlimit(-1.0f, 1.0f, startPan + (float) e.getDistanceFromDragStartX() / (300.0f * s)));
+        drag("height", dragging, juce::jlimit(-1.0f, 1.0f, startHeight - (float) e.getDistanceFromDragStartY() / (430.0f * 0.36f * s)));
+        repaint();
     }
-
     void mouseUp(const juce::MouseEvent&) override
     {
         if (dragging >= 0)
-            for (auto* name : { "freq", "gain" }) proc.params.getParameter(pid(name, dragging))->endChangeGesture();
-        dragging = painting = -1;
+            for (auto* id : { "pan", "height" }) proc.params.getParameter(pid(id, dragging))->endChangeGesture();
+        dragging = -1;
     }
-
     void mouseDoubleClick(const juce::MouseEvent& e) override
     {
-        const auto p = e.position;
-        if (! graph().contains(p)) return;
-        const int hit = bandAt(p);
-        if (hit >= 0) { setValue("on", hit, 0.0f); return; }
-        for (int b = 0; b < numBands; ++b)
-            if (value("on", b) < 0.5f)
-            {
-                add(b, (float) fx(p.x), (float) dbAt(p.y));
-                select(b);
-                return;
-            }
+        const int hit = haloAt(e.position);
+        if (hit < 0) return;
+        for (auto* id : { "pan", "height", "dist" }) setValue(id, hit, 0.0f); // torna al centro
     }
-
     void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
     {
-        int b = bandAt(e.position);
-        if (b < 0 && graph().contains(e.position)) b = proc.selected;
-        if (b >= 0 && value("on", b) > 0.5f)
-            setValue("q", b, juce::jlimit(0.1f, 18.0f, value("q", b) * std::pow(2.0f, wheel.deltaY)));
+        int hit = haloAt(e.position);
+        if (hit < 0 && stage().contains(e.position) && visible(proc.selected)) hit = proc.selected;
+        if (hit >= 0)
+            setValue("dist", hit, juce::jlimit(0.0f, 1.0f, value("dist", hit) + wheel.deltaY * 0.25f));
     }
 
 private:
-    static juce::Rectangle<float> graph() { return { 46.0f, 62.0f, 808.0f, 340.0f }; }
-    static juce::Rectangle<int> chip(int b) { return { 46 + b * 101 + b / 2, 428, 95, 30 }; }
-    static juce::Rectangle<int> cell(int i) { return { 132 + i * 36 + (i / 4) * 6, 554, 32, 28 }; }
-
-    static float xOf(double f) { return 46.0f + (float) (std::log(f / 20.0) / std::log(1000.0)) * 808.0f; }
-    static double fx(float x) { return juce::jlimit(20.0, 20000.0, 20.0 * std::pow(1000.0, (x - 46.0f) / 808.0)); }
-    static float yOf(double db) { return 232.0f - (float) db * (170.0f / 18.0f); }
-    static double dbAt(float y) { return juce::jlimit(-18.0, 18.0, (232.0 - y) * (18.0 / 170.0)); }
-
-    double sampleRate() const { return proc.getSampleRate() > 0 ? proc.getSampleRate() : 44100.0; }
-    float value(const char* name, int b) const { return proc.params.getRawParameterValue(pid(name, b))->load(); }
-
-    // dentro un gesto gia' aperto
-    void drag(const char* name, int b, float v)
+    static juce::Rectangle<float> stage() { return { 20.0f, 64.0f, 680.0f, 456.0f }; }
+    static float scaleAt(float z) { return 1.0f - z * 0.48f; }
+    static juce::Point<float> project(float x, float y, float z) // x -1..1, y 0..1, z 0..1
     {
-        auto* p = proc.params.getParameter(pid(name, b));
+        const float s = scaleAt(z);
+        return { 360.0f + x * 330.0f * s, 282.0f + (0.5f - y) * 430.0f * s };
+    }
+
+    float value(const char* id, int i) const { return proc.params.getRawParameterValue(pid(id, i))->load(); }
+    void drag(const char* id, int i, float v)
+    {
+        auto* p = proc.params.getParameter(pid(id, i));
         p->setValueNotifyingHost(p->convertTo0to1(v));
     }
-    void setValue(const char* name, int b, float v)
+    void setValue(const char* id, int i, float v)
     {
-        auto* p = proc.params.getParameter(pid(name, b));
+        auto* p = proc.params.getParameter(pid(id, i));
         p->beginChangeGesture();
-        drag(name, b, v);
+        drag(id, i, v);
         p->endChangeGesture();
     }
-
-    void add(int b, float frequency, float db)
+    bool visible(int i) const { return ((proc.seen.load() >> i) & 1u) != 0; }
+    std::vector<int> shown() const
     {
-        const int type = frequency < 40.0f ? eq::lowCut : (frequency > 12000.0f ? eq::highShelf : eq::bell);
-        setValue("type", b, (float) type);
-        setValue("freq", b, frequency);
-        setValue("gain", b, type == eq::lowCut ? 0.0f : db);
-        setValue("q", b, type == eq::bell ? 1.0f : 0.71f);
-        setValue("steps", b, 65535.0f);
-        setValue("on", b, 1.0f);
+        std::vector<int> v;
+        for (int i = 0; i < numSources; ++i)
+            if (visible(i)) v.push_back(i);
+        return v;
     }
 
-    void paintStep(int i)
+    // posizione sullo schermo; con "live" segue anche i movimenti di Orbit e Breathe
+    juce::Point<float> centre(int i, bool live = true) const
     {
-        const int mask = (int) value("steps", proc.selected);
-        const int next = painting == 1 ? (mask | (1 << i)) : (mask & ~(1 << i));
-        if (next != mask) setValue("steps", proc.selected, (float) next);
+        const bool moving = live && proc.level[(size_t) i].load() > 0.0005f;
+        const float x = moving ? proc.shownPan[(size_t) i].load() : value("pan", i);
+        const float z = moving ? proc.shownDist[(size_t) i].load() : value("dist", i);
+        const float h = value("height", i);
+        auto p = project(x * 0.91f, 0.5f + h * 0.36f, z);
+        // aloni nello stesso identico punto: li sventaglio solo a video per poterli prendere
+        int same = 0, before = 0;
+        for (int j : shown())
+            if (std::abs(value("pan", j) - value("pan", i)) < 0.03f && std::abs(value("height", j) - h) < 0.03f
+                && std::abs(value("dist", j) - value("dist", i)) < 0.03f)
+            {
+                ++same;
+                if (j < i) ++before;
+            }
+        if (same > 1)
+        {
+            const float a = juce::MathConstants<float>::twoPi * (float) before / (float) same;
+            p += { std::cos(a) * 44.0f, std::sin(a) * 30.0f };
+        }
+        return p;
+    }
+    int haloAt(juce::Point<float> p) const
+    {
+        int best = -1;
+        float distanceBest = 32.0f;
+        for (int i : shown())
+        {
+            const float d = p.getDistanceFrom(centre(i));
+            if (d < distanceBest) { best = i; distanceBest = d; }
+        }
+        return best;
+    }
+    juce::Rectangle<int> chipBounds(int index, int count) const
+    {
+        const int w = juce::jmin(150, (940 - (count - 1) * 7) / juce::jmax(1, count));
+        return { 20 + index * (w + 7), 534, w, 70 };
+    }
+    int chipAt(juce::Point<int> p) const
+    {
+        const auto list = shown();
+        for (int k = 0; k < (int) list.size(); ++k)
+            if (chipBounds(k, (int) list.size()).contains(p)) return list[(size_t) k];
+        return -1;
     }
 
-    void select(int b)
+    void select(int i)
     {
-        proc.selected = b;
-        freqLink.reset();
-        gainLink.reset();
-        qLink.reset();
-        typeLink.reset();
-        for (auto* s : { &freq, &gain, &q }) s->setColour(juce::Slider::rotarySliderFillColourId, bandColour(b));
-        freqLink = std::make_unique<APVTS::SliderAttachment>(proc.params, pid("freq", b), freq);
-        gainLink = std::make_unique<APVTS::SliderAttachment>(proc.params, pid("gain", b), gain);
-        qLink = std::make_unique<APVTS::SliderAttachment>(proc.params, pid("q", b), q);
-        typeLink = std::make_unique<APVTS::ComboBoxAttachment>(proc.params, pid("type", b), typeBox);
-
-        // l'aggancio al parametro imposta il testo: lo riscrivo leggibile
-        freq.textFromValueFunction = [](double v) {
-            return v >= 1000.0 ? juce::String(v / 1000.0, 2) + " kHz" : juce::String(juce::roundToInt(v)) + " Hz";
+        proc.selected = i;
+        panLink.reset();
+        heightLink.reset();
+        distanceLink.reset();
+        widthLink.reset();
+        amountLink.reset();
+        priorityLink.reset();
+        for (auto* s : { &pan, &height, &distance, &width }) s->setColour(juce::Slider::rotarySliderFillColourId, sourceColour(i));
+        panLink = std::make_unique<APVTS::SliderAttachment>(proc.params, pid("pan", i), pan);
+        heightLink = std::make_unique<APVTS::SliderAttachment>(proc.params, pid("height", i), height);
+        distanceLink = std::make_unique<APVTS::SliderAttachment>(proc.params, pid("dist", i), distance);
+        widthLink = std::make_unique<APVTS::SliderAttachment>(proc.params, pid("width", i), width);
+        amountLink = std::make_unique<APVTS::SliderAttachment>(proc.params, pid("amount", i), amount);
+        priorityLink = std::make_unique<APVTS::ComboBoxAttachment>(proc.params, pid("prio", i), priority);
+        pan.textFromValueFunction = [](double v) {
+            const int n = juce::roundToInt(v * 100.0);
+            return n == 0 ? juce::String("C") : juce::String(n < 0 ? "L " : "R ") + juce::String(std::abs(n));
         };
-        gain.textFromValueFunction = [](double v) { return juce::String(v, 1) + " dB"; };
-        q.textFromValueFunction = [](double v) { return juce::String(v, 2); };
-        out.textFromValueFunction = gain.textFromValueFunction;
-        for (auto* s : { &freq, &gain, &q, &out }) s->updateText();
+        height.textFromValueFunction = [](double v) { return (v > 0.004 ? "+" : "") + juce::String(v * 6.0, 1) + " dB"; };
+        distance.textFromValueFunction = width.textFromValueFunction = [](double v) { return juce::String(juce::roundToInt(v * 100.0)) + " %"; };
+        amount.textFromValueFunction = distance.textFromValueFunction;
+        for (auto* s : { &pan, &height, &distance, &width }) s->updateText();
+        if (! name.isBeingEdited()) name.setText(proc.sourceName(i), juce::dontSendNotification);
         repaint();
     }
 
-    int bandAt(juce::Point<float> p) const
+    void drawStage(juce::Graphics& g)
     {
-        for (int b = numBands - 1; b >= 0; --b)
-            if (value("on", b) > 0.5f && p.getDistanceFrom(dot(b)) < 13.0f) return b;
-        return -1;
-    }
-    juce::Point<float> dot(int b) const
-    {
-        const int type = (int) value("type", b);
-        return { xOf(value("freq", b)), yOf(type <= eq::highShelf ? value("gain", b) : 0.0f) };
-    }
-
-    static void text(juce::Graphics& g, const juce::String& s, juce::Rectangle<int> r, float size, juce::Colour c,
-                     juce::Justification j, bool bold = false)
-    {
-        g.setColour(c);
-        g.setFont(juce::Font(juce::FontOptions(size, bold ? juce::Font::bold : juce::Font::plain)));
-        g.drawText(s, r, j);
-    }
-
-    void drawGraph(juce::Graphics& g)
-    {
-        const auto r = graph();
-        const double sr = sampleRate();
-        g.setColour(juce::Colour(0xff08060d));
-        g.fillRoundedRectangle(r, 8.0f);
-
-        const double marks[] = { 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000 };
-        const char* names[] = { "20", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "20k" };
-        for (int i = 0; i < 10; ++i)
-        {
-            const float x = xOf(marks[i]);
-            g.setColour(juce::Colour(0x10ffffff));
-            g.drawVerticalLine((int) x, r.getY(), r.getBottom());
-            text(g, names[i], { juce::jlimit(46, 824, (int) x - 15), 404, 30, 16 }, 10.0f, juce::Colour(0xff8b849c), juce::Justification::centred);
-        }
-        for (int db = -12; db <= 12; db += 6)
-        {
-            g.setColour(juce::Colour(db == 0 ? 0x30ffffff : 0x10ffffff));
-            g.drawHorizontalLine((int) yOf(db), r.getX(), r.getRight());
-            text(g, (db > 0 ? "+" : "") + juce::String(db), { 8, (int) yOf(db) - 7, 32, 14 }, 10.0f,
-                 juce::Colour(0xff8b849c), juce::Justification::centredRight);
-        }
-
+        const auto r = stage();
+        g.setColour(juce::Colour(0xff07050d));
+        g.fillRoundedRectangle(r, 12.0f);
         juce::Graphics::ScopedSaveState clip(g);
         g.reduceClipRegion(r.toNearestInt());
 
-        if (proc.analyzer)
+        auto line = [&g](juce::Point<float> a, juce::Point<float> b, juce::uint32 c) {
+            g.setColour(juce::Colour(c));
+            g.drawLine({ a, b }, 1.0f);
+        };
+        juce::Path floor;
+        floor.startNewSubPath(project(-1, 0, 0));
+        for (auto p : { project(1, 0, 0), project(1, 0, 1), project(-1, 0, 1) }) floor.lineTo(p);
+        floor.closeSubPath();
+        g.setColour(juce::Colour(0x148b5cf6));
+        g.fillPath(floor);
+        for (int i = -4; i <= 4; ++i)
         {
-            const auto before = spectrum(dbPre, sr), after = spectrum(dbPost, sr);
-            g.setColour(juce::Colour(0x22ffffff));
-            g.strokePath(before, juce::PathStrokeType(1.0f));
-            auto filled = after;
-            filled.lineTo(r.getRight(), r.getBottom());
-            filled.lineTo(r.getX(), r.getBottom());
-            filled.closeSubPath();
-            g.setGradientFill(juce::ColourGradient(juce::Colour(0x668b5cf6), 0.0f, r.getY(),
-                                                   juce::Colour(0x088b5cf6), 0.0f, r.getBottom(), false));
-            g.fillPath(filled);
-            g.setColour(juce::Colour(0x888b5cf6));
-            g.strokePath(after, juce::PathStrokeType(1.0f));
+            line(project((float) i / 4, 0, 0), project((float) i / 4, 0, 1), 0x30a78bfa);
+            line(project((float) i / 4, 0, 1), project((float) i / 4, 1, 1), 0x18a78bfa);
         }
-
-        constexpr int points = 405;
-        std::array<double, points> total {};
-        const bool bypass = bypassButton.getToggleState();
-        for (int b = 0; b < numBands; ++b)
+        for (int i = 0; i <= 5; ++i)
         {
-            if (value("on", b) < 0.5f) continue;
-            const auto c = eq::make((int) value("type", b), value("freq", b), value("gain", b), value("q", b), sr);
-            juce::Path line;
-            for (int i = 0; i < points; ++i)
+            const float z = (float) i / 5;
+            line(project(-1, 0, z), project(1, 0, z), 0x30a78bfa);
+            line(project(-1, 0, z), project(-1, 1, z), 0x18a78bfa);
+            line(project(1, 0, z), project(1, 1, z), 0x18a78bfa);
+        }
+        for (int i = 0; i <= 4; ++i)
+        {
+            const float y = (float) i / 4;
+            line(project(-1, y, 1), project(1, y, 1), 0x18a78bfa);
+            line(project(-1, y, 0), project(-1, y, 1), 0x18a78bfa);
+            line(project(1, y, 0), project(1, y, 1), 0x18a78bfa);
+        }
+        for (float x : { -1.0f, 1.0f })
+            for (float y : { 0.0f, 1.0f }) line(project(x, y, 0), project(x, y, 1), 0x66a78bfa);
+
+        const auto dim = juce::Colour(0xff8b849c);
+        drawText(g, "BRIGHT", { 34, 72, 80, 16 }, 11.0f, dim, juce::Justification::centredLeft, true);
+        drawText(g, "WARM", { 34, 480, 80, 16 }, 11.0f, dim, juce::Justification::centredLeft, true);
+        drawText(g, "LEFT", { 34, 498, 60, 16 }, 11.0f, dim, juce::Justification::centredLeft, true);
+        drawText(g, "RIGHT", { 626, 498, 60, 16 }, 11.0f, dim, juce::Justification::centredRight, true);
+        drawText(g, "wheel = distance", { 560, 72, 126, 16 }, 11.0f, dim, juce::Justification::centredRight);
+
+        auto list = shown();
+        if (list.empty())
+        {
+            const auto box = juce::Rectangle<int>(120, 232, 480, 100);
+            g.setColour(juce::Colour(0xee15121d));
+            g.fillRoundedRectangle(box.toFloat(), 10.0f);
+            drawText(g, "No sounds yet", box.withHeight(34).translated(0, 8), 15.0f, juce::Colours::white, juce::Justification::centred, true);
+            drawText(g, "Sidechain your mixer tracks to this one", box.withHeight(18).translated(0, 44), 12.0f, dim, juce::Justification::centred);
+            drawText(g, "Wrapper > Processing > Auto map inputs, then press Play", box.withHeight(18).translated(0, 64), 12.0f, dim, juce::Justification::centred);
+            return;
+        }
+        // i lontani prima, cosi' i vicini stanno davanti
+        std::sort(list.begin(), list.end(), [this](int a, int b) { return value("dist", a) > value("dist", b); });
+
+        for (int i : list)
+        {
+            const auto colour = sourceColour(i);
+            const auto c = centre(i);
+            const float z = value("dist", i), s = scaleAt(z);
+            const float level = juce::jlimit(0.0f, 1.0f, (juce::Decibels::gainToDecibels(smoothed[(size_t) i], -48.0f) + 48.0f) / 48.0f);
+            const float radius = (30.0f + 34.0f * level) * s;
+            const float wide = 0.55f + 0.45f * value("width", i);
+            const float floorY = project(0, 0, z).y;
+            g.setColour(colour.withAlpha(0.18f));
+            g.fillEllipse(c.x - radius * wide, floorY - radius * 0.22f, radius * 2.0f * wide, radius * 0.44f);
+            g.setColour(colour.withAlpha(0.3f));
+            const float dashes[] = { 3.0f, 4.0f };
+            g.drawDashedLine({ c.x, c.y, c.x, floorY }, dashes, 2);
+
+            juce::Graphics::ScopedSaveState state(g);
+            g.addTransform(juce::AffineTransform::scale(wide, 1.0f, c.x, c.y));
+            const float outer = radius * 1.7f;
+            juce::ColourGradient glow(colour.withAlpha(0.35f + 0.55f * level), c.x, c.y, colour.withAlpha(0.0f), c.x + outer, c.y, true);
+            glow.addColour(0.35, colour.withAlpha(0.22f + 0.25f * level));
+            g.setGradientFill(glow);
+            g.fillEllipse(c.x - outer, c.y - outer, outer * 2.0f, outer * 2.0f);
+            for (float k : { 0.66f, 1.0f })
             {
-                const float x = r.getX() + (float) i * 2.0f;
-                const double db = juce::Decibels::gainToDecibels(std::abs(eq::response(c, fx(x), sr)), -60.0);
-                total[(size_t) i] += db;
-                if (i == 0) line.startNewSubPath(x, yOf(db));
-                else line.lineTo(x, yOf(db));
+                g.setColour(colour.withAlpha(k < 0.8f ? 0.6f : 0.28f));
+                g.drawEllipse(c.x - radius * k, c.y - radius * k, radius * 2.0f * k, radius * 2.0f * k, 1.2f);
             }
-            auto area = line;
-            area.lineTo(r.getRight(), yOf(0));
-            area.lineTo(r.getX(), yOf(0));
-            area.closeSubPath();
-            g.setColour(bandColour(b).withAlpha(b == proc.selected ? 0.22f : 0.08f));
-            g.fillPath(area);
-            g.setColour(bandColour(b).withAlpha(0.55f));
-            g.strokePath(line, juce::PathStrokeType(1.0f));
         }
-
-        juce::Path sum;
-        for (int i = 0; i < points; ++i)
+        for (int i : list)
         {
-            const float x = r.getX() + (float) i * 2.0f, y = yOf(bypass ? 0.0 : total[(size_t) i]);
-            if (i == 0) sum.startNewSubPath(x, y);
-            else sum.lineTo(x, y);
+            const auto c = centre(i);
+            const float s = scaleAt(value("dist", i)), core = 4.0f + 4.0f * s;
+            g.setColour(juce::Colours::white);
+            g.fillEllipse(c.x - core, c.y - core, core * 2.0f, core * 2.0f);
+            if (i == proc.selected) g.drawEllipse(c.x - 16.0f, c.y - 16.0f, 32.0f, 32.0f, 1.6f);
+            drawText(g, proc.sourceName(i), { (int) c.x - 60, (int) c.y - 34, 120, 14 }, 12.0f, juce::Colours::white,
+                     juce::Justification::centred, true);
         }
-        g.setColour(juce::Colour(0x30ffffff));
-        g.strokePath(sum, juce::PathStrokeType(7.0f));
-        g.setColour(juce::Colour(0xfffff6d6));
-        g.strokePath(sum, juce::PathStrokeType(2.2f));
+        for (int i : list)
+            for (int j : list)
+                if (j > i && ((proc.clash[(size_t) i].load() >> j) & 1u) != 0)
+                {
+                    const auto a = centre(i), b = centre(j);
+                    const auto m = (a + b) * 0.5f;
+                    g.setColour(juce::Colour(0xffff4d6d));
+                    g.drawLine({ a, b }, 1.5f);
+                    juce::Path ring, dashed;
+                    ring.addEllipse(m.x - 18.0f, m.y - 14.0f, 36.0f, 28.0f);
+                    const float dashes[] = { 4.0f, 3.0f };
+                    juce::PathStrokeType(2.0f).createDashedStroke(dashed, ring, dashes, 2);
+                    g.fillPath(dashed);
+                    const auto tag = juce::Rectangle<float>(m.x - 28.0f, m.y + 18.0f, 56.0f, 17.0f);
+                    g.setColour(juce::Colour(0xee3b0d18));
+                    g.fillRoundedRectangle(tag, 8.0f);
+                    drawText(g, "CLASH", tag.toNearestInt(), 10.0f, juce::Colour(0xffff9aac), juce::Justification::centred, true);
+                }
+    }
 
-        bool any = false;
-        for (int b = 0; b < numBands; ++b)
+    void drawPanel(juce::Graphics& g)
+    {
+        g.setColour(juce::Colour(0xff181424));
+        g.fillRoundedRectangle(712.0f, 64.0f, 248.0f, 456.0f, 12.0f);
+        g.setColour(juce::Colour(0x14ffffff));
+        g.drawRoundedRectangle(712.0f, 64.0f, 248.0f, 456.0f, 12.0f, 1.0f);
+        const int i = proc.selected;
+        g.setColour(sourceColour(i));
+        g.fillEllipse(726.0f, 82.0f, 12.0f, 12.0f);
+        const auto dim = juce::Colour(0xff8b849c);
+        drawText(g, "IN " + juce::String(i + 1), { 900, 80, 48, 16 }, 10.0f, dim, juce::Justification::centredRight, true);
+        drawText(g, "double-click the name to rename", { 724, 100, 224, 14 }, 9.0f, juce::Colour(0xff6f687f));
+        const char* labels[] = { "PAN", "HEIGHT", "DISTANCE", "WIDTH" };
+        for (int k = 0; k < 4; ++k)
+            drawText(g, labels[k], { 732 + (k % 2) * 108, 114 + (k / 2) * 94, 100, 12 }, 10.0f, dim, juce::Justification::centred, true);
+        drawText(g, "NICHE FX", { 724, 301, 120, 16 }, 11.0f, juce::Colour(0xffa78bfa), juce::Justification::centredLeft, true);
+        drawText(g, "AMOUNT", { 724, 430, 120, 14 }, 10.0f, dim, juce::Justification::centredLeft, true);
+    }
+
+    void drawChips(juce::Graphics& g)
+    {
+        const auto list = shown();
+        for (int k = 0; k < (int) list.size(); ++k)
         {
-            if (value("on", b) < 0.5f) continue;
-            any = true;
-            const auto p = dot(b);
-            if (b == proc.selected)
+            const int i = list[(size_t) k];
+            const auto r = chipBounds(k, (int) list.size());
+            const auto colour = sourceColour(i);
+            const bool on = i == proc.selected;
+            g.setColour(juce::Colour(on ? 0xff221d30 : 0xff15121d));
+            g.fillRoundedRectangle(r.toFloat(), 10.0f);
+            g.setColour(on ? colour : juce::Colour(0x14ffffff));
+            g.drawRoundedRectangle(r.toFloat(), 10.0f, 1.0f);
+            g.setColour(colour);
+            g.fillEllipse((float) r.getX() + 8.0f, (float) r.getY() + 12.0f, 9.0f, 9.0f);
+            drawText(g, proc.sourceName(i), r.withHeight(18).translated(0, 8).withTrimmedLeft(21), 11.0f, juce::Colour(0xffe8e2f6),
+                     juce::Justification::centredLeft, true);
+            const int bars = juce::jmin(24, (r.getWidth() - 14) / 5);
+            for (int b = 0; b < bars; ++b)
             {
-                g.setColour(bandColour(b).withAlpha(0.6f));
-                g.drawEllipse(p.x - 16.0f, p.y - 16.0f, 32.0f, 32.0f, 2.0f);
+                const float v = history[(size_t) i][(size_t) (24 - bars + b)];
+                const float level = juce::jlimit(0.0f, 1.0f, (juce::Decibels::gainToDecibels(v, -48.0f) + 48.0f) / 48.0f);
+                const float h = 2.0f + 24.0f * level;
+                g.setColour(colour.withAlpha(on ? 0.9f : 0.55f));
+                g.fillRect((float) (r.getX() + 8 + b * 5), (float) r.getY() + 48.0f - h * 0.5f, 3.0f, h);
             }
-            g.setColour(bandColour(b));
-            g.fillEllipse(p.x - 11.0f, p.y - 11.0f, 22.0f, 22.0f);
-            text(g, juce::String(b + 1), { (int) p.x - 11, (int) p.y - 11, 22, 22 }, 11.0f, juce::Colour(0xff0a0810),
-                 juce::Justification::centred, true);
-        }
-        if (! any)
-            text(g, "Double-click to add a band", r.toNearestInt().withTrimmedBottom(260), 14.0f, juce::Colour(0xff8b849c),
-                 juce::Justification::centred);
-    }
-
-    juce::Path spectrum(const std::array<float, bins>& db, double sr) const
-    {
-        const auto r = graph();
-        juce::Path path;
-        for (int px = 0; px <= 808; px += 3)
-        {
-            const double f0 = 20.0 * std::pow(1000.0, px / 808.0), f1 = 20.0 * std::pow(1000.0, (px + 3) / 808.0);
-            const double b0 = juce::jlimit(0.0, bins - 2.0, f0 * fftSize / sr);
-            const int i0 = (int) b0, i1 = juce::jlimit(i0, bins - 1, (int) (f1 * fftSize / sr));
-            const float frac = (float) (b0 - i0);
-            float v = db[(size_t) i0] * (1.0f - frac) + db[(size_t) i0 + 1] * frac;
-            for (int i = i0 + 1; i <= i1; ++i) v = juce::jmax(v, db[(size_t) i]);
-            // inclinazione di 3 dB per ottava, per leggere meglio gli acuti
-            v += 3.0f * (float) std::log2(f0 / 1000.0);
-            const float t = juce::jlimit(0.0f, 1.0f, (v + 90.0f) / 90.0f);
-            const float x = r.getX() + (float) px, y = r.getBottom() - t * r.getHeight();
-            if (px == 0) path.startNewSubPath(x, y);
-            else path.lineTo(x, y);
-        }
-        return path;
-    }
-
-    void drawMeter(juce::Graphics& g)
-    {
-        g.setColour(juce::Colour(0xff08060c));
-        g.fillRoundedRectangle(866.0f, 62.0f, 18.0f, 340.0f, 4.0f);
-        const float db = juce::Decibels::gainToDecibels(level, -48.0f);
-        const int lit = juce::roundToInt(juce::jlimit(0.0f, 1.0f, (db + 48.0f) / 48.0f) * 40.0f);
-        for (int i = 0; i < 40; ++i)
-        {
-            const juce::Colour c(i > 35 ? 0xfffb7185 : (i > 29 ? 0xfffbbf24 : 0xff34d399));
-            g.setColour(c.withAlpha(i < lit ? 1.0f : 0.1f));
-            g.fillRect(870.0f, 392.0f - (float) i * 8.2f, 10.0f, 6.0f);
-        }
-    }
-
-    void analyse(const std::array<std::atomic<float>, fftSize>& source, std::array<float, bins>& db)
-    {
-        const int start = proc.scopePos;
-        for (int i = 0; i < fftSize; ++i)
-            work[(size_t) i] = source[(size_t) ((start + i) % fftSize)].load(std::memory_order_relaxed);
-        std::fill(work.begin() + fftSize, work.end(), 0.0f);
-        window.multiplyWithWindowingTable(work.data(), (size_t) fftSize);
-        fft.performFrequencyOnlyForwardTransform(work.data());
-        for (int i = 0; i < bins; ++i)
-        {
-            const float now = juce::Decibels::gainToDecibels(work[(size_t) i] / (fftSize * 0.25f), -120.0f);
-            db[(size_t) i] = juce::jmax(now, db[(size_t) i] - 1.5f);
         }
     }
 
     void timerCallback() override
     {
-        analyse(proc.scopePre, dbPre);
-        analyse(proc.scopePost, dbPost);
-        level = juce::jmax(proc.peakOut.exchange(0.0f), level * 0.85f);
-        const int s = proc.selected;
-        const bool on = value("on", s) > 0.5f;
-        const int type = (int) value("type", s);
-        freq.setEnabled(on);
-        q.setEnabled(on);
-        gain.setEnabled(on && type <= eq::highShelf);
-        typeBox.setEnabled(on);
-        allButton.setEnabled(on);
-        invertButton.setEnabled(on);
+        for (int i = 0; i < numSources; ++i)
+        {
+            const float now = proc.level[(size_t) i].load();
+            smoothed[(size_t) i] = juce::jmax(now, smoothed[(size_t) i] * 0.85f);
+            auto& h = history[(size_t) i];
+            std::rotate(h.begin(), h.begin() + 1, h.end());
+            h.back() = smoothed[(size_t) i];
+        }
+        const auto list = shown();
+        if (! list.empty() && ! visible(proc.selected)) select(list.front());
+        const bool any = visible(proc.selected);
+        for (auto* c : std::initializer_list<juce::Component*> { &pan, &height, &distance, &width, &amount, &priority, &name })
+            c->setEnabled(any);
+        const int fx = (int) value("fx", proc.selected);
+        for (int k = 0; k < 6; ++k)
+        {
+            fxButtons[(size_t) k].setEnabled(any);
+            fxButtons[(size_t) k].setToggleState(fx == k + 1, juce::dontSendNotification);
+        }
+        amount.setEnabled(any && fx != 0);
+        if (! name.isBeingEdited()) name.setText(proc.sourceName(proc.selected), juce::dontSendNotification);
         repaint();
     }
 
     Look look; // dichiarato per primo: distrutto per ultimo
     Processor& proc;
-    juce::Slider freq, gain, q, out;
-    juce::ComboBox typeBox;
-    juce::TextButton abButton { "A" }, analyzerButton { "ANALYZER" }, bypassButton { "BYPASS" },
-                     allButton { "ALL" }, invertButton { "INVERT" };
-    std::unique_ptr<APVTS::SliderAttachment> freqLink, gainLink, qLink, outLink;
-    std::unique_ptr<APVTS::ComboBoxAttachment> typeLink;
-    std::unique_ptr<APVTS::ButtonAttachment> bypassLink;
-    juce::dsp::FFT fft { 12 };
-    juce::dsp::WindowingFunction<float> window { (size_t) fftSize, juce::dsp::WindowingFunction<float>::hann, false };
-    std::array<float, fftSize * 2> work {};
-    std::array<float, bins> dbPre {}, dbPost {};
-    float level = 0;
-    int dragging = -1, painting = -1;
+    juce::Slider pan, height, distance, width, amount, depth, output;
+    juce::TextButton spaceButton { "MAKE SPACE" }, abButton { "A" }, bypassButton { "BYPASS" };
+    std::array<juce::TextButton, 6> fxButtons;
+    juce::ComboBox priority;
+    juce::Label name;
+    std::unique_ptr<APVTS::SliderAttachment> panLink, heightLink, distanceLink, widthLink, amountLink, depthLink, outputLink;
+    std::unique_ptr<APVTS::ComboBoxAttachment> priorityLink;
+    std::unique_ptr<APVTS::ButtonAttachment> spaceLink, bypassLink;
+    std::array<float, numSources> smoothed {};
+    std::array<std::array<float, 24>, numSources> history {};
+    int dragging = -1;
+    float startPan = 0, startHeight = 0;
 };
 
 juce::AudioProcessorEditor* Processor::createEditor() { return new Editor(*this); }
