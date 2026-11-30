@@ -1,20 +1,14 @@
-# AURA
+# LEAD IN
 
-Mixer spaziale VST3 con effetti: un solo plugin, fino a 12 suoni mostrati come aloni in una stanza.
+VST3 per creare riser al contrario e stutter davanti a una voce.
 
-## Collegamento in FL Studio
-1. Mettere AURA su una traccia libera del mixer.
-2. Per ogni suono: selezionare la sua traccia, clic destro sull'invio verso AURA, **Sidechain to this track**.
-3. Togliere a quei suoni l'invio al Master.
-4. Wrapper (ingranaggio) > Processing > **Auto map inputs**. Poi Play.
+1. Mettere il plugin sulla traccia della voce.
+2. CAPTURE, poi Play: registra da quando la voce entra (max 8 s, si ferma dopo 1 s di silenzio).
+3. Trascinare il cursore sulla forma d'onda bianca per scegliere il pezzo da usare.
+4. Scegliere RISER, STUTTER o BOTH, un preset e regolare i knob. PREVIEW per ascoltare.
+5. DRAG TO PLAYLIST: trascinare il file nella Playlist facendolo FINIRE dove attacca la voce.
+   Un clic senza trascinare salva il file in Documenti/LeadIn.
 
-## Comandi
-- Trascinare un alone: sinistra/destra = pan, su/giu' = piu' brillante o piu' caldo. Rotellina = distanza. Doppio clic = torna al centro.
-- MAKE SPACE + DEPTH: abbassa le frequenze in conflitto del suono con priorita' minore (a parita', quello con ingresso piu' alto).
-- AUTO ARRANGE: dispone i suoni in base alle frequenze e al nome (808, KICK, SNARE, VOCAL restano al centro), mette un low cut dove sotto non c'e' nulla e accende MAKE SPACE. Premere Play prima. UNDO AUTO annulla.
-- Per ogni suono: volume, low cut, mute, solo. Doppio clic su uno slider per azzerarlo.
-- FREQUENCIES: chi occupa quali zone; in rosso quanto viene tolto al suono selezionato.
-- ROOM = grandezza del riverbero, MONO = controllo in mono.
-- Effetti per ogni suono: Orbit, Breathe, Trail, Underwater, Old Radio, Ghost.
+Il plugin non modifica l'audio della traccia, salvo durante PREVIEW.
 
-Build: scheda Actions, scaricare `AURA-VST3` e copiare `AURA.vst3` in `C:\Program Files\Common Files\VST3`.
+Build: scheda Actions, scaricare `LEADIN-VST3` e copiare `LeadIn.vst3` in `C:\Program Files\Common Files\VST3`.
