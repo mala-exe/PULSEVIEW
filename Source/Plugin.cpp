@@ -153,6 +153,37 @@ public:
             if (bus.getNumChannels() > 1) inputs[i][1] = bus.getReadPointer(1);
         }
 
+        // FL manda lo stesso segnale su tutti gli ingressi non collegati: le copie si ignorano
+        {
+            auto same = [samples](const float* a0, const float* a1, const float* b0, const float* b1) {
+                float energy = 0;
+                for (int n = 0; n < samples; ++n)
+                {
+                    if (std::abs(a0[n] - b0[n]) > 1.0e-6f) return false;
+                    if (a1 != nullptr && b1 != nullptr && std::abs(a1[n] - b1[n]) > 1.0e-6f) return false;
+                    energy = juce::jmax(energy, std::abs(a0[n]));
+                }
+                return energy > 1.0e-5f;
+            };
+            const unsigned off = hidden.load(), force = forced.load();
+            const float* kept[numSources + 1][2] {};
+            kept[0][0] = buffer.getReadPointer(0);
+            kept[0][1] = buffer.getNumChannels() > 1 ? buffer.getReadPointer(1) : nullptr;
+            int keptCount = 1;
+            for (int i = 0; i < numSources; ++i)
+            {
+                if (inputs[i][0] == nullptr) continue;
+                if ((off >> i) & 1u) { inputs[i][0] = inputs[i][1] = nullptr; continue; }
+                if ((force >> i) & 1u) continue;
+                bool copy = false;
+                for (int k = 0; k < keptCount && ! copy; ++k) copy = same(inputs[i][0], inputs[i][1], kept[k][0], kept[k][1]);
+                if (copy) { inputs[i][0] = inputs[i][1] = nullptr; continue; }
+                kept[keptCount][0] = inputs[i][0];
+                kept[keptCount][1] = inputs[i][1];
+                ++keptCount;
+            }
+        }
+
         for (int start = 0; start < samples; start += maxChunk)
         {
             const int length = juce::jmin(maxChunk, samples - start);
@@ -207,7 +238,7 @@ public:
                 reduction[(size_t) i][(size_t) b] = (float) s.reduction[(size_t) b];
             }
         }
-        seen.fetch_or(alive);
+        seen.fetch_or(alive & ~hidden.load());
         peakOut = juce::jmax(peakOut.load(), outPeak);
         mainLevel = direct.getMagnitude(0, juce::jmin(samples, maxChunk));
     }
@@ -227,12 +258,35 @@ public:
     {
         auto state = params.copyState();
         state.setProperty("seen", (int) seen.load(), nullptr);
+        state.setProperty("hidden", (int) hidden.load(), nullptr);
+        state.setProperty("forced", (int) forced.load(), nullptr);
         return state;
     }
     void restore(const juce::ValueTree& state)
     {
         params.replaceState(state);
-        seen.fetch_or((unsigned) (int) state.getProperty("seen", 0));
+        hidden = (unsigned) (int) state.getProperty("hidden", 0);
+        forced = (unsigned) (int) state.getProperty("forced", 0);
+        seen.fetch_or((unsigned) (int) state.getProperty("seen", 0) & ~hidden.load());
+    }
+    // aggiunta e rimozione a mano di un suono
+    int addSource()
+    {
+        for (int i = 0; i < numSources; ++i)
+            if (((seen.load() >> i) & 1u) == 0)
+            {
+                hidden &= ~(1u << i);
+                forced |= 1u << i;
+                seen |= 1u << i;
+                return i;
+            }
+        return -1;
+    }
+    void removeSource(int i)
+    {
+        hidden |= 1u << i;
+        forced &= ~(1u << i);
+        seen &= ~(1u << i);
     }
     void getStateInformation(juce::MemoryBlock& data) override
     {
@@ -304,7 +358,7 @@ public:
     APVTS params;
     std::array<std::atomic<float>, numSources> level, shownPan, shownDist;
     std::array<std::atomic<unsigned>, numSources> clash;
-    std::atomic<unsigned> seen { 0 };
+    std::atomic<unsigned> seen { 0 }, hidden { 0 }, forced { 0 };
     std::atomic<float> mainLevel { 0.0f }, peakOut { 0.0f };
     using Table = std::array<std::array<std::atomic<float>, aura::numBands>, numSources>;
     Table average, power, reduction;
@@ -525,8 +579,19 @@ public:
 
     void mouseDown(const juce::MouseEvent& e) override
     {
+        if (addChip().contains(e.getPosition()))
+        {
+            const int added = proc.addSource();
+            if (added >= 0) select(added);
+            return;
+        }
         const int chipHit = chipAt(e.getPosition());
-        if (chipHit >= 0) { select(chipHit); return; }
+        if (chipHit >= 0)
+        {
+            if (e.mods.isPopupMenu()) { proc.removeSource(chipHit); const auto l = shown(); if (! l.empty()) select(l.front()); }
+            else select(chipHit);
+            return;
+        }
         const int hit = haloAt(e.position);
         if (hit < 0) return;
         select(hit);
@@ -629,6 +694,11 @@ private:
         }
         return best;
     }
+    juce::Rectangle<int> addChip() const
+    {
+        const int n = (int) shown().size();
+        return n >= numSources ? juce::Rectangle<int>() : chipBounds(n, n + 1);
+    }
     juce::Rectangle<int> chipBounds(int index, int count) const
     {
         const int w = juce::jmin(150, (940 - (count - 1) * 7) / juce::jmax(1, count));
@@ -637,8 +707,9 @@ private:
     int chipAt(juce::Point<int> p) const
     {
         const auto list = shown();
+        const int count = (int) list.size() + (list.size() < (size_t) numSources ? 1 : 0);
         for (int k = 0; k < (int) list.size(); ++k)
-            if (chipBounds(k, (int) list.size()).contains(p)) return list[(size_t) k];
+            if (chipBounds(k, count).contains(p)) return list[(size_t) k];
         return -1;
     }
 
@@ -862,10 +933,21 @@ private:
     void drawChips(juce::Graphics& g)
     {
         const auto list = shown();
+        const int count = (int) list.size() + (list.size() < (size_t) numSources ? 1 : 0);
+        if (const auto add = addChip(); ! add.isEmpty())
+        {
+            g.setColour(juce::Colour(0x0cffffff));
+            g.fillRoundedRectangle(add.toFloat(), 10.0f);
+            g.setColour(juce::Colour(0x33a78bfa));
+            g.drawRoundedRectangle(add.toFloat(), 10.0f, 1.0f);
+            drawText(g, "+ ADD SOUND", add.withHeight(26), 11.0f, juce::Colour(0xffa78bfa), juce::Justification::centred, true);
+            drawText(g, list.empty() ? "or route tracks here" : "right-click a sound to remove", add.withTrimmedTop(32).withHeight(26), 9.0f,
+                     juce::Colour(0xff6f687f), juce::Justification::centred);
+        }
         for (int k = 0; k < (int) list.size(); ++k)
         {
             const int i = list[(size_t) k];
-            const auto r = chipBounds(k, (int) list.size());
+            const auto r = chipBounds(k, count);
             const auto colour = sourceColour(i);
             const bool on = i == proc.selected;
             g.setColour(juce::Colour(on ? 0xff221d30 : 0xff15121d));
